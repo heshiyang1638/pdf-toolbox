@@ -11,6 +11,18 @@
 - 翻译：本地 CTranslate2 模型、OpenAI 兼容接口、DeepL、Google、LibreTranslate、Sakura 等
 - 漫画模式：气泡检测、段落合并、按气泡回填译文、拟声词保留原文
 
+## 界面预览
+
+| 阅读与批注 | 双页模式 |
+| --- | --- |
+| <img src="docs/images/main-window.png" alt="主界面" width="430"> | <img src="docs/images/two-page.png" alt="双页模式" width="430"> |
+
+| OCR 识别翻译 | AI 视觉整页 |
+| --- | --- |
+| <img src="docs/images/ocr-dialog.png" alt="OCR 识别翻译" width="430"> | <img src="docs/images/vision-dialog.png" alt="AI 视觉整页" width="430"> |
+
+> 截图使用自动生成的示例 PDF，已隐藏本机路径和密钥信息。
+
 ## 环境要求
 
 - Windows 10/11
