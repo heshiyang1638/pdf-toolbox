@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Build and packaging output
+build/
+dist/
+*.spec
+*.zip
+*.7z
+*.exe
+*.msi
+
+# Downloaded runtime dependencies, OCR models and portable binaries
+deps/
+models/
+vendor/
+
+# Logs and temporary files
+logs/
+*.log
+*.tmp
+_tmp*
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Local PDFs / test pages (may contain copyrighted or personal content)
+*.pdf
+SpongeBob*
+OCR识别测试图/
+.screenshots/
+
+# Editors, AI tools and local configuration
+.idea/
+.vscode/
+.trae/
+.env
+.env.*
+secrets*.json
+config.local.*

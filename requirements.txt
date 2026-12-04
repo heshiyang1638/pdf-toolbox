@@ -1,0 +1,9 @@
+pyside6>=6.6
+pymupdf>=1.23.8
+pillow>=10.0
+numpy>=1.26
+opencv-python>=4.8
+ctranslate2>=4.0
+sentencepiece>=0.1.99
+pyinstaller>=6.0
+onnxruntime>=1.17
