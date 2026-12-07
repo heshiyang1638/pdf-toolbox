@@ -16,6 +16,7 @@ import json
 import logging
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -270,6 +271,45 @@ def _extract_json(raw: str) -> dict:
     return {}
 
 
+def _vision_model_warning(base: str, model: str) -> str:
+    """本地 LM Studio 时检查模型是不是视觉模型，返回给用户看的提示。"""
+    if not model:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(base)
+        if (parts.hostname or "").lower() not in ("127.0.0.1", "localhost"):
+            return ""
+        endpoint = f"{parts.scheme}://{parts.netloc}/api/v0/models"
+        with urllib.request.urlopen(endpoint, timeout=3) as response:
+            data = json.loads(response.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return ""
+    entries = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        return ""
+    entry = next(
+        (item for item in entries if str(item.get("id", "")).lower() == model.lower()),
+        None,
+    )
+    if entry is None:
+        return ""
+    state = str(entry.get("state") or "")
+    kind = str(entry.get("type") or "")
+    if state and state != "loaded":
+        return f"模型 {model} 当前未加载，请先在 LM Studio 里加载一个视觉模型再重试"
+    if kind == "llm":
+        return (
+            f"模型 {model} 是纯文本模型，不能接收整页图片。"
+            "「AI 视觉整页」请换用视觉模型（如 qwen2.5-vl-7b-instruct、"
+            "google/gemma-4-e4b、qwen/qwen3.5-9b）；"
+            "如果只想做文本翻译，请改用「英译中」工作流，OCR 选 PP-OCRv6/CTD，"
+            "翻译服务选 OpenAI 兼容并填这个模型。"
+        )
+    if kind and kind not in ("vlm", "vision"):
+        return f"模型 {model} 的类型是 {kind}，不是视觉模型，无法处理整页图片"
+    return ""
+
+
 def _http_post_json_stream(
     url: str, payload: dict, timeout: float, headers: dict[str, str]
 ) -> tuple[str, bool]:
@@ -287,7 +327,28 @@ def _http_post_json_stream(
     plain: list[str] = []
     error = ""
     streamed = False
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    try:
+        response = urllib.request.urlopen(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            raw = exc.read(8192).decode("utf-8", "replace")
+            try:
+                obj = json.loads(raw)
+                err = obj.get("error") if isinstance(obj, dict) else None
+                if isinstance(err, dict):
+                    detail = str(err.get("message") or err)
+                else:
+                    detail = str(err or (obj.get("message") if isinstance(obj, dict) else "") or raw)
+            except json.JSONDecodeError:
+                detail = raw
+        except Exception:  # noqa: BLE001
+            pass
+        detail = re.sub(r"\s+", " ", detail).strip()[:300]
+        raise OcrEngineUnavailable(
+            f"HTTP {exc.code} {exc.reason}：{detail or '服务端没有返回错误详情'}"
+        ) from exc
+    with response:
         for raw_line in response:
             line = raw_line.decode("utf-8", "replace").strip()
             if not line:
@@ -745,6 +806,9 @@ def run_vision_translate(
     api_key = params.get("api_key", "").strip()
     if not base:
         raise OcrEngineUnavailable("AI 视觉整页翻译需要填写 OpenAI 兼容接口地址")
+    warning = _vision_model_warning(base, model)
+    if warning:
+        raise OcrEngineUnavailable(warning)
 
     data, _, _ = _encode_image(image_path, max_side=2000, max_bytes=4_000_000)
     source = str(params.get("source_lang") or ocr_lang or "auto").lower()
