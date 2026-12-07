@@ -22,7 +22,7 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
-from .models import OcrEngineUnavailable, OcrLine
+from .models import OcrEngineUnavailable, OcrError, OcrLine
 from .translate import USER_AGENT, _http_post, _http_post_json, _openai_endpoint
 
 _BAIDU_TOKEN_URL = "https://aip.baidubce.com/oauth/2.0/token"
@@ -808,7 +808,8 @@ def run_vision_translate(
         raise OcrEngineUnavailable("AI 视觉整页翻译需要填写 OpenAI 兼容接口地址")
     warning = _vision_model_warning(base, model)
     if warning:
-        raise OcrEngineUnavailable(warning)
+        # 模型类型/加载状态属于配置错误：直接中止，不按单页故障重试
+        raise OcrError(warning)
 
     data, _, _ = _encode_image(image_path, max_side=2000, max_bytes=4_000_000)
     source = str(params.get("source_lang") or ocr_lang or "auto").lower()
