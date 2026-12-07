@@ -13,6 +13,10 @@ from __future__ import annotations
 from typing import Optional
 
 from .fitz_backend import fitz
+from .performance import disable_background_throttling
+
+# 渲染子进程同样会被 Windows 后台节流，启动时先给自己解除
+disable_background_throttling()
 
 # 每个子进程各自持有的文档句柄：同一数据源连续渲染时复用，避免反复解析
 _DOCS: dict[str, tuple[tuple, object]] = {}

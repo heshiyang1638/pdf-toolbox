@@ -282,7 +282,17 @@ class OcrTranslateDialog(QDialog):
         self.setWindowTitle("OCR 识别翻译")
         self.setWindowFlag(Qt.WindowType.WindowMinimizeButtonHint, True)
         self.setWindowFlag(Qt.WindowType.WindowMaximizeButtonHint, True)
-        self.resize(1240, 860)
+        # 按可用屏幕区域收缩，避免窗口右侧/底部跑到屏幕或任务栏下面
+        self.setMinimumSize(760, 520)
+        screen = self.screen()
+        area = screen.availableGeometry() if screen is not None else None
+        width, height = 1240, 860
+        if area is not None:
+            width = min(width, max(760, area.width() - 60))
+            height = min(height, max(520, area.height() - 60))
+        self.resize(width, height)
+        if area is not None:
+            self.move(area.center() - self.rect().center())
         self._build_ui()
         self._connect_signals()
         self._refresh_engine_list(force=False)

@@ -17,6 +17,7 @@ from .core.logging_setup import (
     install_qt_message_handler,
     setup_logging,
 )
+from .core.performance import disable_background_throttling
 from .core.runtime_deps import activate as activate_runtime_deps
 from .core.settings import AppSettings
 from .ui.main_window import MainWindow
@@ -54,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
     # 尽早配置日志与崩溃记录：即使后面初始化失败，也能在 logs 目录里留痕
     setup_logging()
+    # 关闭 Windows 11 的后台执行节流：最小化时 OCR/渲染不应变慢
+    disable_background_throttling()
     startup_timer = Timer()
     # 按需安装的 ONNX Runtime 在 <应用目录>/deps 里，必须先于任何 onnxruntime 导入
     activate_runtime_deps()

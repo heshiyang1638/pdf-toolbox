@@ -173,6 +173,7 @@ class MainWindow(QMainWindow):
         self._build_status_bar()
         self._connect_signals()
         self._restore_geometry()
+        QTimer.singleShot(0, self._ensure_on_screen)
         self._refresh_document_ui()
         self._apply_memory_saver(self.settings.memory_saver)
         # 事件循环一启动就预热渲染子进程，避免打开第一份 PDF 时白等冷启动
@@ -1857,6 +1858,25 @@ class MainWindow(QMainWindow):
                 self.restoreGeometry(geometry)
             except Exception:
                 pass
+
+    def _ensure_on_screen(self) -> None:
+        """窗口恢复后收进可用屏幕区域，避免底部跑到任务栏下面。"""
+        if self.isMaximized() or self.isFullScreen():
+            return
+        screen = QApplication.screenAt(self.frameGeometry().center()) or self.screen()
+        if screen is None:
+            return
+        area = screen.availableGeometry()
+        frame = self.frameGeometry()
+        width = min(frame.width(), area.width())
+        height = min(frame.height(), area.height())
+        if width < frame.width() or height < frame.height():
+            self.resize(width, height)
+            frame = self.frameGeometry()
+        x = min(max(frame.x(), area.left()), area.right() - frame.width() + 1)
+        y = min(max(frame.y(), area.top()), area.bottom() - frame.height() + 1)
+        if x != frame.x() or y != frame.y():
+            self.move(x, y)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         if not self._confirm_discard_changes():
