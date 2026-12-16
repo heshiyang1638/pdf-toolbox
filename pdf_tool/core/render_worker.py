@@ -70,7 +70,13 @@ def _pixmap(page, kind: str, dpi: float, target_px: tuple[int, int],
         matrix = fitz.Matrix(zoom, zoom)
 
     clip = None
-    if region and region[2] > region[0] and region[3] > region[1]:
+    if (
+        region
+        and target_px[0] > 0
+        and target_px[1] > 0
+        and region[2] > region[0]
+        and region[3] > region[1]
+    ):
         x0, y0, x1, y1 = region
         clip = fitz.Rect(
             rect.width * x0 / target_px[0],

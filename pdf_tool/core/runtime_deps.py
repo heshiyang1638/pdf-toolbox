@@ -714,9 +714,13 @@ def install_python_engine(
             if version:
                 args.append(f"{name}=={version}")
     code = _run_pip([*args, "-i", index], report)
+    if cancelled():
+        raise RuntimeError("操作已取消")
     if code != 0 and index != _PIP_FALLBACK_INDEX:
         report(0, 0, "镜像安装失败，改用官方 PyPI 重试…")
         code = _run_pip([*args, "-i", _PIP_FALLBACK_INDEX], report)
+        if cancelled():
+            raise RuntimeError("操作已取消")
     if code != 0:
         raise RuntimeError(
             f"{project} 安装失败（pip 返回 {code}）。\n"

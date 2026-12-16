@@ -105,6 +105,10 @@ class _RenderTask(QRunnable):
             if not request.cancelled.is_set():
                 self._signals.failed.emit(request, f"{type(exc).__name__}: {exc}")
             return
+        finally:
+            # 兜底线程池只在进程池不可用时才会走到这里：用完就放开句柄，
+            # 否则线程本地缓存的文档句柄会一直占着文件，Windows 下保存/删除都会失败
+            release_thread_document()
         elapsed = time.perf_counter() - started
         if request.cancelled.is_set():
             return  # 已滚出视口 / 文档已切换，直接丢弃
@@ -138,7 +142,13 @@ def render_page_image(request: RenderRequest) -> QImage:
         matrix = fitz.Matrix(zoom, zoom)
 
     clip = None
-    if request.region and request.region[2] > request.region[0] and request.region[3] > request.region[1]:
+    if (
+        request.region
+        and request.target_px[0] > 0
+        and request.target_px[1] > 0
+        and request.region[2] > request.region[0]
+        and request.region[3] > request.region[1]
+    ):
         x0, y0, x1, y1 = request.region
         clip = fitz.Rect(
             rect.width * x0 / request.target_px[0],
@@ -237,17 +247,6 @@ def acquire_document(source: RenderSource):
     # 同时持有 bytes 引用：内存源的字节不能先于句柄被回收
     _local.doc = (key, doc, source.data)
     return doc, False
-
-
-class _ReleaseTask(QRunnable):
-    """空任务：只为在某个工作线程里执行一次"放开句柄"。"""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setAutoDelete(True)
-
-    def run(self) -> None:  # noqa: D102
-        release_thread_document()
 
 
 # ==================== 渲染子进程 ====================

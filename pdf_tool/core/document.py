@@ -521,6 +521,8 @@ class PdfDocument(QObject):
             page.set_rotation((int(page.rotation) + delta) % 360)
             changed += 1
         if changed:
+            # 旋转会交换 page.rect 的宽高，缓存的页面尺寸必须作废
+            self._page_sizes.clear()
             self._touch()
         return changed
 
@@ -682,8 +684,11 @@ class PdfDocument(QObject):
             return
         try:
             doc = fitz.open(str(path))
-            if doc.needs_pass and self._password:
-                doc.authenticate(self._password)
+            if doc.needs_pass:
+                if not self._password or doc.authenticate(self._password) <= 0:
+                    doc.close()
+                    self._doc = None
+                    return
             self._doc = doc
         except Exception:
             self._doc = None

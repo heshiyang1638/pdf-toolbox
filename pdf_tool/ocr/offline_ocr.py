@@ -62,7 +62,10 @@ def detect_regions(image_path: Path, mode: str = "auto") -> list[tuple[float, fl
             "区域检测需要 opencv 与 numpy。安装命令：pip install opencv-python-headless numpy"
         ) from exc
 
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    # Windows 下 cv2.imread 不支持含中文的路径，改为先按字节读取再解码
+    image = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise OcrEngineUnavailable("无法读取页面图片")
     height, width = image.shape[:2]

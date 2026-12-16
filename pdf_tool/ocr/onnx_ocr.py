@@ -374,7 +374,13 @@ def recognize(
         device = "CPU"
     chars = _load_chars(rec_path, dict_path, int(rec.get_outputs()[0].shape[-1]))
 
-    image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
+    # cv2.imread 在 Windows 上无法读取含中文的路径（临时目录常带中文用户名），
+    # 先读出字节再解码，兼容任意路径
+    import numpy as np
+
+    image = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    if image is None:
+        image = cv2.imread(str(image_path), cv2.IMREAD_COLOR)
     if image is None:
         raise OcrEngineUnavailable("无法读取页面图片")
     limit = int(params.get("det_limit", "") or _DET_LIMIT)

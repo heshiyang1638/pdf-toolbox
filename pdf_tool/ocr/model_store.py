@@ -350,6 +350,9 @@ _SKIP_SUFFIXES = (".h5", ".msgpack", ".ot", ".onnx", ".ckpt", ".pth", ".gguf")
 
 def _wanted_file(name: str) -> bool:
     lower = name.lower()
+    # 仓库返回的文件名不可信：拒绝绝对路径、盘符和 ..，防止写到目标目录之外
+    if name.startswith(("/", "\\")) or ":" in name or ".." in Path(name).parts:
+        return False
     if lower.startswith(".") or lower in _SKIP_NAMES:
         return False
     if "tf_model" in lower or "flax_model" in lower or "rust_model" in lower:

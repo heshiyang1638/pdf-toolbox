@@ -50,7 +50,12 @@ class FunctionTask(QRunnable):
             logger.exception("后台任务失败：%s", getattr(self._func, "__name__", self._func))
             self.signals.failed.emit(f"{type(exc).__name__}: {exc}")
         else:
-            if not self._cancel.is_set():
+            if self._cancel.is_set():
+                # 任务函数没检查取消标志、正常返回了：也要回一个失败信号，
+                # 否则界面的「取消中」状态永远收不到回调，按钮会一直锁着
+                logger.info("后台任务已取消：%s", getattr(self._func, "__name__", self._func))
+                self.signals.failed.emit("操作已取消")
+            else:
                 self.signals.finished.emit(result)
 
 

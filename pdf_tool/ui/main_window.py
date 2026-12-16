@@ -1539,6 +1539,11 @@ class MainWindow(QMainWindow):
         if not self.doc.is_open:
             dialogs.show_warning(self, "请先打开一个 PDF", "打开 PDF 后即可使用「OCR 识别翻译」。")
             return
+        if self._ocr_dialog is not None:
+            # 已有窗口：先激活，别再生成一次源快照/临时文件
+            self._ocr_dialog.raise_()
+            self._ocr_dialog.activateWindow()
+            return
         try:
             source = self.doc.render_source()
         except Exception as exc:
@@ -1558,10 +1563,6 @@ class MainWindow(QMainWindow):
             except OSError as exc:
                 dialogs.show_error(self, exc)
                 return
-        if self._ocr_dialog is not None:
-            self._ocr_dialog.raise_()
-            self._ocr_dialog.activateWindow()
-            return
         try:
             dialog = OcrTranslateDialog(
                 path, self.doc.page_count, self.settings, self.jobs, None
@@ -1868,13 +1869,19 @@ class MainWindow(QMainWindow):
             return
         area = screen.availableGeometry()
         frame = self.frameGeometry()
-        width = min(frame.width(), area.width())
-        height = min(frame.height(), area.height())
-        if width < frame.width() or height < frame.height():
-            self.resize(width, height)
+        # resize() 改的是客户区尺寸，frameGeometry() 还包含标题栏与边框：
+        # 直接按 frame 的宽高当客户区去缩，会多出一圈边框，窗口反而被推到屏幕外
+        extra_w = max(0, frame.width() - self.width())
+        extra_h = max(0, frame.height() - self.height())
+        max_client_w = max(200, area.width() - extra_w)
+        max_client_h = max(150, area.height() - extra_h)
+        if self.width() > max_client_w or self.height() > max_client_h:
+            self.resize(min(self.width(), max_client_w), min(self.height(), max_client_h))
             frame = self.frameGeometry()
-        x = min(max(frame.x(), area.left()), area.right() - frame.width() + 1)
-        y = min(max(frame.y(), area.top()), area.bottom() - frame.height() + 1)
+        max_x = max(area.left(), area.right() - frame.width() + 1)
+        max_y = max(area.top(), area.bottom() - frame.height() + 1)
+        x = min(max(frame.x(), area.left()), max_x)
+        y = min(max(frame.y(), area.top()), max_y)
         if x != frame.x() or y != frame.y():
             self.move(x, y)
 

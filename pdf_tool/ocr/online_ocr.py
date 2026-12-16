@@ -363,14 +363,19 @@ def _http_post_json_stream(
                 chunk = json.loads(data)
             except json.JSONDecodeError:
                 continue
+            if not isinstance(chunk, dict):
+                continue
             streamed = True
             if isinstance(chunk.get("error"), dict):
                 error = str(chunk["error"].get("message") or chunk["error"])
                 continue
             choices = chunk.get("choices") or []
-            if not choices:
+            if not isinstance(choices, list) or not choices:
                 continue
-            delta = choices[0].get("delta") or {}
+            first = choices[0] if isinstance(choices[0], dict) else {}
+            delta = first.get("delta") or {}
+            if not isinstance(delta, dict):
+                continue
             part = delta.get("content")
             if isinstance(part, str):
                 pieces.append(part)
