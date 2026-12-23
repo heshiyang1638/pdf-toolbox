@@ -8,7 +8,7 @@ from functools import partial
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QInputDialog,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
@@ -49,7 +50,10 @@ from ..core.tasks import JobRunner
 from ..ops.annotations import AnnotationController, AnnotationSpec, make_text_rect
 from ..ops.file_ops import extract_pages, merge_pdfs as op_merge_pdfs, open_source_document, split_pdf as op_split_pdf
 from ..ops.image_ops import export_pages_to_images, images_to_pdf as op_images_to_pdf
+from ..ops.page_numbers import add_page_numbers as op_add_page_numbers
 from ..ops.page_ops import format_page_range
+from ..ops.text_export import export_document_text
+from ..ops.text_search import search_document
 from ..ops.printing import render_pages_for_print
 from ..ops.text_edit import replace_span_text, resolve_font
 from ..ops.watermark import apply_watermark, page_snapshot
@@ -127,7 +131,32 @@ class WidthSpinBox(QDoubleSpinBox):
             )
 
 
+class SearchLineEdit(QLineEdit):
+    """查找输入框：Enter 下一个，Shift+Enter 上一个，Esc 关闭查找栏。"""
+
+    next_requested = Signal()
+    previous_requested = Signal()
+    escape_requested = Signal()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        key = event.key()
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                self.previous_requested.emit()
+            else:
+                self.next_requested.emit()
+            event.accept()
+            return
+        if key == Qt.Key.Key_Escape:
+            self.escape_requested.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
+    FIND_RESULT_LIMIT = 2000
+
     def __init__(self, settings: Optional[AppSettings] = None, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.settings = settings or AppSettings()
@@ -142,6 +171,12 @@ class MainWindow(QMainWindow):
         self._job_task = None
         self._syncing_page = False
         self._erasing = False
+        # 全文搜索状态
+        self._find_hits: list[tuple[int, tuple[float, float, float, float]]] = []
+        self._find_index = -1
+        self._find_truncated = False
+        self._find_task = None
+        self._find_generation = 0
         # 状态栏文件大小的缓存（避免每次刷新都 stat 磁盘）
         self._status_size_path = None
         self._status_size_text = "-"
@@ -170,6 +205,7 @@ class MainWindow(QMainWindow):
         self._build_actions()
         self._build_menus()
         self._build_toolbar()
+        self._build_find_bar()
         self._build_status_bar()
         self._connect_signals()
         self._restore_geometry()
@@ -265,7 +301,10 @@ class MainWindow(QMainWindow):
         self.act_save = self._make_action("保存", S.SP_DialogSaveButton, "Ctrl+S", self.save)
         self.act_save_as = self._make_action("另存为…", None, "Ctrl+Shift+S", self.save_as)
         self.act_export_images = self._make_action("导出图片…", None, None, self.export_images)
+        self.act_export_text = self._make_action("导出文本…", None, None, self.export_text_file)
         self.act_images_to_pdf = self._make_action("图片合成 PDF…", None, None, self.images_to_pdf)
+        self.act_find = self._make_action("查找…", None, "Ctrl+F", self.show_find_bar)
+        self.act_find.setToolTip("在整份文档中查找文字（Ctrl+F，Enter 下一个，Shift+Enter 上一个）")
         self.act_merge = self._make_action("合并 PDF…", None, None, self.merge_pdfs)
         self.act_split = self._make_action("拆分 PDF…", None, None, self.split_pdf)
         self.act_ocr_translate = self._make_action("OCR 识别翻译…", None, None, self.ocr_translate)
@@ -287,6 +326,7 @@ class MainWindow(QMainWindow):
         self.act_insert_pdf = self._make_action("插入 PDF…", None, None, self.insert_pdf)
         self.act_extract = self._make_action("提取选中页面…", None, None, self.extract_selected)
         self.act_watermark = self._make_action("添加水印…", None, None, self.add_watermark)
+        self.act_page_numbers = self._make_action("添加页码…", None, None, self.add_page_numbers)
         self.act_metadata = self._make_action("文档元信息…", None, None, self.edit_metadata)
 
         self.act_single = self._make_action("单页", None, "Ctrl+1", lambda: self.set_view_mode(MODE_SINGLE), True)
@@ -378,6 +418,7 @@ class MainWindow(QMainWindow):
         file_menu.addAction(self.act_save_as)
         file_menu.addSeparator()
         file_menu.addAction(self.act_export_images)
+        file_menu.addAction(self.act_export_text)
         file_menu.addAction(self.act_images_to_pdf)
         file_menu.addSeparator()
         file_menu.addAction(self.act_merge)
@@ -390,6 +431,8 @@ class MainWindow(QMainWindow):
         edit_menu = menubar.addMenu("编辑")
         edit_menu.addAction(self.act_undo)
         edit_menu.addAction(self.act_redo)
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.act_find)
 
         tools_menu = menubar.addMenu("工具")
         tools_menu.addAction(self.act_ocr_translate)
@@ -413,6 +456,7 @@ class MainWindow(QMainWindow):
         tools_menu.addAction(self.act_font_size)
         tools_menu.addSeparator()
         tools_menu.addAction(self.act_watermark)
+        tools_menu.addAction(self.act_page_numbers)
         tools_menu.addAction(self.act_metadata)
 
         view_menu = menubar.addMenu("视图")
@@ -646,6 +690,40 @@ class MainWindow(QMainWindow):
 
         self._refresh_zoom_button()
 
+    def _build_find_bar(self) -> None:
+        """顶部第二行查找栏：默认隐藏，Ctrl+F 显示。"""
+        bar = QToolBar("查找栏", self)
+        bar.setMovable(False)
+        bar.setFloatable(False)
+        bar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBarBreak()
+        self.addToolBar(bar)
+        self.find_bar = bar
+
+        self.find_edit = SearchLineEdit(bar)
+        self.find_edit.setPlaceholderText("输入要查找的文字…")
+        self.find_edit.setClearButtonEnabled(True)
+        self.find_edit.setFixedWidth(260)
+        bar.addWidget(self.find_edit)
+
+        self.act_find_prev = self._make_action("上一个", None, "Shift+F3", self._find_previous)
+        self.act_find_next = self._make_action("下一个", None, "F3", self._find_next)
+        bar.addAction(self.act_find_prev)
+        bar.addAction(self.act_find_next)
+
+        self.find_label = QLabel("")
+        self.find_label.setMinimumWidth(140)
+        bar.addWidget(self.find_label)
+
+        self.find_close_action = self._make_action("关闭", None, None, self.hide_find_bar)
+        bar.addAction(self.find_close_action)
+        bar.setVisible(False)
+
+        self._find_timer = QTimer(self)
+        self._find_timer.setSingleShot(True)
+        self._find_timer.setInterval(250)
+        self._find_timer.timeout.connect(self._run_search)
+
     def _build_status_bar(self) -> None:
         bar = self.statusBar()
         self.lbl_path = QLabel("未打开文件")
@@ -687,6 +765,11 @@ class MainWindow(QMainWindow):
         self.canvas.erase_finished.connect(self._on_erase_finished)
         self.canvas.delete_annotations_requested.connect(self._on_delete_annotations)
         self.canvas.page_menu_requested.connect(self._show_canvas_page_menu)
+
+        self.find_edit.textChanged.connect(self._on_find_text_changed)
+        self.find_edit.next_requested.connect(self._find_next)
+        self.find_edit.previous_requested.connect(self._find_previous)
+        self.find_edit.escape_requested.connect(self.hide_find_bar)
 
         self.thumbnails.page_clicked.connect(self._on_thumbnail_clicked)
         self.thumbnails.reorder_requested.connect(self._on_reorder)
@@ -745,11 +828,13 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已打开 {path.name}（{self.doc.page_count} 页）", 6000)
 
     def _after_open(self) -> None:
+        self._reset_find_state()
         self.thumbnails.set_document(self.doc)
         self.canvas.set_document(self.doc)
         self.canvas.goto_page(0)
         self.thumbnails.set_current_page(0)
         self._refresh_document_ui()
+        self._schedule_find_refresh()
 
     def _confirm_discard_changes(self) -> bool:
         if not self.doc.is_open or not self.doc.modified:
@@ -856,6 +941,140 @@ class MainWindow(QMainWindow):
         page = dialogs.ask_goto_page(self, self.canvas.current_page, self.doc.page_count)
         if page is not None:
             self.canvas.goto_page(page)
+
+    # ==================== 全文搜索 ====================
+
+    def _cancel_find_task(self) -> None:
+        task = self._find_task
+        self._find_task = None
+        if task is not None:
+            task.cancel()
+
+    def _reset_find_state(self) -> None:
+        self._find_generation += 1
+        self._cancel_find_task()
+        self._find_hits = []
+        self._find_index = -1
+        self._find_truncated = False
+        self._find_timer.stop()
+        if hasattr(self, "find_label"):
+            self.find_label.setText("")
+        if hasattr(self, "canvas"):
+            self.canvas.set_search_hits([], -1)
+
+    def show_find_bar(self) -> None:
+        if not self.doc.is_open:
+            self.statusBar().showMessage("请先打开 PDF 再查找", 3000)
+            return
+        self.find_bar.show()
+        self.find_edit.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.find_edit.selectAll()
+        if self.find_edit.text().strip() and not self._find_hits and self._find_task is None:
+            self._run_search()
+
+    def hide_find_bar(self) -> None:
+        self.find_bar.hide()
+        self._reset_find_state()
+        self.canvas.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_find_text_changed(self, _text: str) -> None:
+        # 查询词一变，旧结果和还在跑的旧搜索都立即作废，避免旧命中短暂闪回
+        self._reset_find_state()
+        if self.find_edit.text().strip() and self.find_bar.isVisible():
+            self._find_timer.start()
+
+    def _run_search(self) -> None:
+        self._find_timer.stop()
+        query = self.find_edit.text().strip()
+        if not self.doc.is_open or not query or not self.find_bar.isVisible():
+            self._reset_find_state()
+            return
+        # 先作废旧搜索，再把查找放到后台线程：几百页的文档逐页 search_for
+        # 放在主线程会把界面卡住，输入过程中每改一个字都会顿一下
+        self._reset_find_state()
+        generation = self._find_generation
+        try:
+            source = self.doc.render_source()
+        except Exception as exc:
+            self.find_label.setText("查找失败")
+            self.statusBar().showMessage(f"查找失败：{exc}", 5000)
+            return
+        self.find_label.setText("查找中…")
+        task = self.jobs.start(search_document, source, query, self.FIND_RESULT_LIMIT)
+        self._find_task = task
+        task.signals.finished.connect(
+            lambda result, g=generation: self._on_search_finished(g, result)
+        )
+        task.signals.failed.connect(
+            lambda message, g=generation: self._on_search_failed(g, message)
+        )
+
+    def _on_search_finished(self, generation: int, result) -> None:
+        if generation != self._find_generation or not self.doc.is_open:
+            return
+        self._find_task = None
+        hits, truncated = result if isinstance(result, tuple) else (result, False)
+        self._find_hits = list(hits or [])
+        self._find_truncated = bool(truncated)
+        if not self._find_hits:
+            self._find_index = -1
+            self.canvas.set_search_hits([], -1)
+            self.find_label.setText("未找到")
+            return
+        current = self.canvas.current_page
+        self._find_index = 0
+        for index, (page_index, _rect) in enumerate(self._find_hits):
+            if page_index >= current:
+                self._find_index = index
+                break
+        # 只在搜索结果变化时把整份命中的高亮交给画布；上下跳转仅改当前序号，
+        # 不用每次都重新复制/分组最多 2000 条命中
+        self.canvas.set_search_hits(self._find_hits, self._find_index)
+        self._show_find_hit()
+
+    def _on_search_failed(self, generation: int, message: str) -> None:
+        if generation != self._find_generation:
+            return
+        self._find_task = None
+        if "取消" in message or "Cancelled" in message:
+            return
+        self.find_label.setText("查找失败")
+        self.statusBar().showMessage(f"查找失败：{message}", 5000)
+
+    def _schedule_find_refresh(self) -> None:
+        """页面内容变化后刷新搜索结果：用去抖合并整册操作（如批量加页码/水印）。"""
+        if self.find_bar.isVisible() and self.find_edit.text().strip():
+            self._find_timer.start()
+
+    def _find_next(self) -> None:
+        if not self.find_bar.isVisible():
+            self.show_find_bar()
+            return
+        if not self._find_hits:
+            if self._find_task is None and self.find_edit.text().strip():
+                self._run_search()
+            return
+        self._find_index = (self._find_index + 1) % len(self._find_hits)
+        self._show_find_hit()
+
+    def _find_previous(self) -> None:
+        if not self.find_bar.isVisible():
+            self.show_find_bar()
+            return
+        if not self._find_hits:
+            if self._find_task is None and self.find_edit.text().strip():
+                self._run_search()
+            return
+        self._find_index = (self._find_index - 1) % len(self._find_hits)
+        self._show_find_hit()
+
+    def _show_find_hit(self) -> None:
+        if not (0 <= self._find_index < len(self._find_hits)):
+            return
+        page, rect = self._find_hits[self._find_index]
+        self.canvas.show_search_hit(page, rect, self._find_index)
+        suffix = f"（仅显示前 {self.FIND_RESULT_LIMIT} 处）" if self._find_truncated else ""
+        self.find_label.setText(f"{self._find_index + 1}/{len(self._find_hits)}{suffix}")
 
     # ==================== 幻灯片播放 ====================
 
@@ -1025,6 +1244,8 @@ class MainWindow(QMainWindow):
             self.act_save,
             self.act_save_as,
             self.act_export_images,
+            self.act_export_text,
+            self.act_find,
             self.act_print,
             self.act_goto,
             self.act_delete_pages,
@@ -1036,6 +1257,7 @@ class MainWindow(QMainWindow):
             self.act_insert_pdf,
             self.act_extract,
             self.act_watermark,
+            self.act_page_numbers,
             self.act_metadata,
             self.act_single,
             self.act_continuous,
@@ -1065,16 +1287,20 @@ class MainWindow(QMainWindow):
         self.canvas.goto_page(min(self.canvas.current_page, max(0, self.doc.page_count - 1)))
         self.thumbnails.set_current_page(self.canvas.current_page)
         self._refresh_document_ui()
+        self._reset_find_state()
+        self._schedule_find_refresh()
 
     def _on_document_content_changed(self) -> None:
         self.canvas.refresh_layout()
         self.thumbnails.refresh_after_structure_change()
         self._refresh_document_ui()
+        self._schedule_find_refresh()
 
     def _on_page_content_changed(self, page: int) -> None:
         self.canvas.invalidate_page(page)
         self.thumbnails.invalidate_page(page)
         self._refresh_document_ui()
+        self._schedule_find_refresh()
 
     def _on_annotation_changed(self, page: int) -> None:
         if self._erasing:
@@ -1517,6 +1743,37 @@ class MainWindow(QMainWindow):
             lambda paths: dialogs.show_info(self, f"已导出 {len(paths)} 张图片", str(options["out_dir"])),
         )
 
+    def export_text_file(self) -> None:
+        """把当前 PDF 的文字层导出为 txt（扫描页需先 OCR）。"""
+        if not self.doc.is_open:
+            return
+        source_path = self.doc.path
+        if source_path is not None:
+            default = str(source_path.with_name(f"{source_path.stem}_文本.txt"))
+        else:
+            default = str(Path(self.settings.last_directory) / "导出的文本.txt")
+        dialog = dialogs.ExportTextDialog(self, self.doc.page_count, default)
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        options = dialog.options()
+        try:
+            source = self.doc.render_source()
+        except Exception as exc:
+            dialogs.show_error(self, exc)
+            return
+        self.settings.last_directory = str(options["out_path"].parent)
+        self._run_job(
+            export_document_text,
+            dict(
+                source=source,
+                pages=options["pages"],
+                out_path=options["out_path"],
+                page_headings=options["page_headings"],
+            ),
+            "正在导出文本…",
+            lambda path: dialogs.show_info(self, "文本已导出", str(path)),
+        )
+
     def images_to_pdf(self) -> None:
         dialog = dialogs.ImageToPdfDialog(self, self.settings.last_directory)
         if dialog.exec() != dialog.DialogCode.Accepted:
@@ -1698,6 +1955,34 @@ class MainWindow(QMainWindow):
             self.annot.end_batch()
         self.statusBar().showMessage(
             f"已为 {len(changes)} 页添加水印（Ctrl+Z 可撤销），保存时建议另存为新文件", 8000
+        )
+
+    def add_page_numbers(self) -> None:
+        if not self.doc.is_open:
+            return
+        selected = self.thumbnails.selected_pages()
+        page_index = self.canvas.current_page
+        dialog = dialogs.PageNumbersDialog(self, self.doc.page_count, page_index, len(selected))
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+        options = dialog.options()
+        pages = dialog.pages(selected)
+        try:
+            changes = op_add_page_numbers(self.doc, pages, options)
+        except Exception as exc:
+            dialogs.show_error(self, exc)
+            return
+        if not changes:
+            self.statusBar().showMessage("没有添加页码", 3000)
+            return
+        self.annot.begin_batch()
+        try:
+            for change in changes:
+                self.annot.record_content_change(change.page, change.before, change.after)
+        finally:
+            self.annot.end_batch()
+        self.statusBar().showMessage(
+            f"已为 {len(changes)} 页添加页码（Ctrl+Z 可撤销），保存时建议另存为新文件", 8000
         )
 
     def edit_metadata(self) -> None:
@@ -1892,6 +2177,7 @@ class MainWindow(QMainWindow):
         if self._slideshow is not None:
             self._close_slideshow()
         self.settings.save_geometry(self.saveGeometry())
+        self._reset_find_state()
         self.canvas.cancel_requests()
         self.thumbnails.cancel_requests()
         self.render.cancel_all()

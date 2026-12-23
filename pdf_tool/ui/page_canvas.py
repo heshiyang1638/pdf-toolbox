@@ -221,6 +221,11 @@ class PdfCanvas(QAbstractScrollArea):
         # “编辑内容”模式的文字片段缓存：键为 (页码, 文档版本)，值可点击的方框列表
         self._spans_cache: dict[tuple[int, int], list] = {}
         self._hover_span: Optional[tuple[int, int]] = None
+        # 全文搜索高亮：[(页码, 页面坐标矩形)] 与当前选中的结果序号；
+        # 按页分组后绘制时只遍历可见页，不用在每一帧里扫描全部命中
+        self._search_hits: list[tuple[int, tuple[float, float, float, float]]] = []
+        self._search_by_page: dict[int, list[tuple[int, tuple[float, float, float, float]]]] = {}
+        self._search_current = -1
         self._erase_page = -1
         self._erase_last: Optional[tuple[float, float]] = None
         self._erase_pending: list[tuple[float, float]] = []
@@ -328,6 +333,9 @@ class PdfCanvas(QAbstractScrollArea):
         self._selected.clear()
         self._spans_cache.clear()
         self._hover_span = None
+        self._search_hits = []
+        self._search_by_page = {}
+        self._search_current = -1
         self._cancel_interaction()
         self._last_mouse_pos = None
         if doc is not None and doc.is_open:
@@ -353,6 +361,9 @@ class PdfCanvas(QAbstractScrollArea):
         self._selected.clear()
         self._spans_cache.clear()
         self._hover_span = None
+        self._search_hits = []
+        self._search_by_page = {}
+        self._search_current = -1
         if self._doc is not None and self._doc.is_open:
             self._current = max(0, min(self._current, self._doc.page_count - 1))
         self._relayout()
@@ -1242,6 +1253,9 @@ class PdfCanvas(QAbstractScrollArea):
         self._pending_ink.clear()
         self._spans_cache.clear()
         self._hover_span = None
+        self._search_hits = []
+        self._search_by_page = {}
+        self._search_current = -1
         self._schedule_render(immediate=True)
         self.viewport().update()
 
@@ -1328,9 +1342,104 @@ class PdfCanvas(QAbstractScrollArea):
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(rect.adjusted(-1, -1, 1, 1))
 
+        self._paint_search_hits(painter)
         self._paint_edit_spans(painter)
         self._paint_annotations_overlay(painter)
         painter.end()
+
+    # ==================== 全文搜索高亮 ====================
+
+    def set_search_hits(self, hits, current_index: int = -1) -> None:
+        """设置搜索结果高亮；hits 为 [(页码, 页面坐标矩形)]。"""
+        self._search_hits = [
+            (int(page), tuple(float(v) for v in rect[:4])) for page, rect in hits
+        ]
+        self._search_by_page = {}
+        for index, (page, rect) in enumerate(self._search_hits):
+            self._search_by_page.setdefault(page, []).append((index, rect))
+        self._search_current = int(current_index)
+        self.viewport().update()
+
+    def show_search_hit(self, page: int, rect_pt, current_index: int = -1) -> None:
+        """跳到某条搜索结果，并把该处滚动到视口中央。"""
+        if self._doc is None or not self._doc.is_open:
+            return
+        self._stop_wheel_scroll()
+        page = max(0, min(int(page), self._doc.page_count - 1))
+        changed = page != self._current
+        self._current = page
+        if current_index >= 0:
+            self._search_current = int(current_index)
+        self._nav_locked = True
+        try:
+            self._layout_key = None if self._mode == MODE_SINGLE else self._layout_key
+            self._ensure_layout()
+            self._relayout(schedule=False)
+            layout = self._layout.get(page)
+            if layout is not None:
+                try:
+                    doc_page = self._doc.load_page(page)
+                    rotated = fitz.Rect(rect_pt) * doc_page.rotation_matrix
+                    scale = self._scale()
+                    cx = layout.x() + (rotated.x0 + rotated.x1) / 2.0 * scale
+                    cy = layout.y() + (rotated.y0 + rotated.y1) / 2.0 * scale
+                    off_x, off_y = self._center_offset()
+                    hbar = self.horizontalScrollBar()
+                    vbar = self.verticalScrollBar()
+                    hbar.setValue(
+                        int(max(0, min(hbar.maximum(), cx + off_x - self.viewport().width() / 2.0)))
+                    )
+                    vbar.setValue(
+                        int(max(0, min(vbar.maximum(), cy + off_y - self.viewport().height() / 2.0)))
+                    )
+                except Exception:
+                    pass
+        finally:
+            self._nav_locked = False
+        self._schedule_render(immediate=True)
+        self.viewport().update()
+        if changed:
+            self.page_changed.emit(page)
+
+    def _paint_search_hits(self, painter: QPainter) -> None:
+        if not self._search_by_page or self._doc is None:
+            return
+        current_hit = None
+        normal_pen = QPen(QColor(220, 190, 0), 1.2)
+        normal_brush = QColor(255, 235, 59, 90)
+        for page in self._visible_pages():
+            entries = self._search_by_page.get(page)
+            if not entries:
+                continue
+            screen_rect = self._page_screen_rect(page)
+            if screen_rect is None:
+                continue
+            try:
+                doc_page = self._doc.load_page(page)
+            except Exception:
+                continue
+            scale = screen_rect.width() / max(1.0, doc_page.rect.width)
+            matrix = doc_page.rotation_matrix
+            for index, rect_pt in entries:
+                rotated = fitz.Rect(rect_pt) * matrix
+                rect = QRectF(
+                    screen_rect.x() + rotated.x0 * scale,
+                    screen_rect.y() + rotated.y0 * scale,
+                    max(1.0, (rotated.x1 - rotated.x0) * scale),
+                    max(1.0, (rotated.y1 - rotated.y0) * scale),
+                ).adjusted(-1.0, -1.0, 1.0, 1.0)
+                if index == self._search_current:
+                    # 当前命中最后画，避免被同一位置附近的其他命中盖住
+                    current_hit = rect
+                    continue
+                painter.setPen(normal_pen)
+                painter.setBrush(normal_brush)
+                painter.drawRect(rect)
+        if current_hit is not None:
+            painter.setPen(QPen(QColor(230, 110, 0), 1.2))
+            painter.setBrush(QColor(255, 150, 30, 110))
+            painter.drawRect(current_hit)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
 
     def _paint_tiles(self, painter: QPainter, index: int, rect: QRectF) -> bool:
         """按块绘制高倍页；返回是否画出了内容。"""

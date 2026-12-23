@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from ..core.errors import PdfRangeError, describe_exception
 from ..core.logging_setup import LOGGER_NAME, exception_text
+from ..ops.page_numbers import FORMAT_OPTIONS, POSITION_OPTIONS, PageNumberOptions
 from ..ops.page_ops import parse_page_range
 from ..ops.watermark import (
     MODE_GRID,
@@ -1332,3 +1333,176 @@ def ask_copy_page_settings(
     if dialog.exec() == QDialog.DialogCode.Accepted:
         return dialog.values()
     return None
+
+
+# ================= 添加页码 =================
+
+
+class PageNumbersDialog(QDialog):
+    """页码位置、格式、起始编号与应用范围。"""
+
+    def __init__(self, parent, page_count: int, current: int, selected_count: int) -> None:
+        super().__init__(parent)
+        self._page_count = page_count
+        self._current = current
+        self._selected_count = selected_count
+        self.setWindowTitle("添加页码")
+        self.setMinimumWidth(480)
+        form = QFormLayout(self)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.position_combo = theme.ArrowComboBox()
+        for value, label in POSITION_OPTIONS:
+            self.position_combo.addItem(label, value)
+        form.addRow("位置：", self.position_combo)
+
+        self.format_combo = theme.ArrowComboBox()
+        self.format_combo.setEditable(True)
+        self.format_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        for value, label in FORMAT_OPTIONS:
+            self.format_combo.addItem(f"{label}", value)
+        if self.format_combo.lineEdit() is not None:
+            self.format_combo.lineEdit().setPlaceholderText("可输入自定义格式，如：- {n} -")
+        form.addRow("格式：", self.format_combo)
+
+        self.start_spin = QSpinBox()
+        self.start_spin.setRange(1, 9999)
+        self.start_spin.setValue(1)
+        form.addRow("起始页码：", self.start_spin)
+
+        self.font_spin = QDoubleSpinBox()
+        self.font_spin.setRange(6.0, 72.0)
+        self.font_spin.setDecimals(1)
+        self.font_spin.setValue(10.0)
+        self.font_spin.setSuffix(" pt")
+        form.addRow("字号：", self.font_spin)
+
+        self.margin_spin = QDoubleSpinBox()
+        self.margin_spin.setRange(0.0, 200.0)
+        self.margin_spin.setDecimals(1)
+        self.margin_spin.setValue(24.0)
+        self.margin_spin.setSuffix(" pt")
+        self.margin_spin.setToolTip("页码距页面边缘的距离")
+        form.addRow("页边距：", self.margin_spin)
+
+        self.color_button = ColorButton(QColor(64, 64, 64))
+        form.addRow("颜色：", self.color_button)
+
+        scope_row = QHBoxLayout()
+        self.scope_all = QRadioButton("全部页面")
+        self.scope_current = QRadioButton("当前页")
+        self.scope_selected = QRadioButton(f"选中页面（{selected_count}）")
+        self.scope_all.setChecked(True)
+        if selected_count == 0:
+            self.scope_selected.setEnabled(False)
+        scope_row.addWidget(self.scope_all)
+        scope_row.addWidget(self.scope_current)
+        scope_row.addWidget(self.scope_selected)
+        form.addRow("应用范围：", scope_row)
+
+        tip = QLabel(
+            "格式里 {n} 表示当前页码，{total} 表示最后一页的页码。"
+            "页码会写入页面内容，可用 Ctrl+Z 撤销；保存时建议另存为新文件。"
+        )
+        tip.setWordWrap(True)
+        tip.setStyleSheet(theme.muted_text_style())
+        form.addRow(tip)
+
+        buttons = _button_box()
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def options(self) -> PageNumberOptions:
+        color = self.color_button.color()
+        index = self.format_combo.currentIndex()
+        if index >= 0 and self.format_combo.currentText() == self.format_combo.itemText(index):
+            number_format = str(self.format_combo.itemData(index) or "{n}")
+        else:
+            number_format = self.format_combo.currentText().strip() or "{n}"
+        return PageNumberOptions(
+            position=str(self.position_combo.currentData() or "bottom-center"),
+            number_format=number_format,
+            start=int(self.start_spin.value()),
+            font_size=float(self.font_spin.value()),
+            margin=float(self.margin_spin.value()),
+            color=(color.redF(), color.greenF(), color.blueF()),
+        )
+
+    def pages(self, selected_pages: list[int]) -> list[int]:
+        if self.scope_selected.isChecked():
+            return list(selected_pages)
+        if self.scope_current.isChecked():
+            return [self._current]
+        return list(range(self._page_count))
+
+
+# ================= 导出文本 =================
+
+
+class ExportTextDialog(QDialog):
+    """把 PDF 文字层导出为 txt。"""
+
+    def __init__(self, parent, page_count: int, default_path: str) -> None:
+        super().__init__(parent)
+        self._page_count = page_count
+        self.setWindowTitle("导出文本")
+        self.setMinimumWidth(560)
+        form = QFormLayout(self)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+        self.range_edit = QLineEdit()
+        self.range_edit.setPlaceholderText("留空 = 全部页面；例如：1-3,5,8-10")
+        form.addRow("页码范围：", self.range_edit)
+
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(default_path)
+        browse = QPushButton("浏览…")
+        browse.clicked.connect(self._pick_path)
+        path_row.addWidget(self.path_edit)
+        path_row.addWidget(browse)
+        form.addRow("输出文件：", path_row)
+
+        self.headings_check = QCheckBox("每页前添加「第 N 页」分隔标题")
+        self.headings_check.setChecked(page_count > 1)
+        form.addRow("", self.headings_check)
+
+        tip = QLabel("只导出 PDF 自带的文字层；扫描件没有文字层，需要先做 OCR 识别翻译。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(theme.muted_text_style())
+        form.addRow(tip)
+
+        buttons = _button_box()
+        buttons.accepted.connect(self._on_accept)
+        buttons.rejected.connect(self.reject)
+        form.addRow(buttons)
+
+    def _pick_path(self) -> None:
+        name, _ = QFileDialog.getSaveFileName(
+            self, "导出文本", self.path_edit.text().strip(), "文本文件 (*.txt)"
+        )
+        if name:
+            if Path(name).suffix.lower() != ".txt":
+                name += ".txt"
+            self.path_edit.setText(name)
+
+    def _on_accept(self) -> None:
+        try:
+            parse_page_range(self.range_edit.text(), self._page_count, allow_empty=True)
+        except Exception as exc:
+            show_error(self, exc)
+            return
+        if not self.path_edit.text().strip():
+            show_warning(self, "请选择输出文件")
+            return
+        self.accept()
+
+    def options(self) -> dict:
+        pages = parse_page_range(self.range_edit.text(), self._page_count, allow_empty=True)
+        if not pages:
+            pages = list(range(self._page_count))
+        return {
+            "pages": pages,
+            "out_path": Path(self.path_edit.text().strip()),
+            "page_headings": self.headings_check.isChecked(),
+        }
